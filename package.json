@@ -1,0 +1,11 @@
+{
+  "name": "async-notification-service",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Async notification service portfolio project with queue, retries and dead-letter handling.",
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node --test"
+  }
+}
