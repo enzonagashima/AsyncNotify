@@ -33,15 +33,74 @@ function sendJson(res, statusCode, payload) {
   res.end(JSON.stringify(payload));
 }
 
+function createOpenApiSpec() {
+  return {
+    openapi: '3.0.3',
+    info: {
+      title: 'Async Notification API',
+      version: '1.0.0',
+      description: 'API de notificacoes assincronas com fila, retry, webhook e persistencia em disco.'
+    },
+    paths: {
+      '/': {
+        get: {
+          summary: 'API overview'
+        }
+      },
+      '/health': {
+        get: {
+          summary: 'Health check'
+        }
+      },
+      '/metrics': {
+        get: {
+          summary: 'Delivery metrics'
+        }
+      },
+      '/notifications': {
+        get: {
+          summary: 'List notifications'
+        },
+        post: {
+          summary: 'Create notification'
+        }
+      },
+      '/notifications/{id}': {
+        get: {
+          summary: 'Get notification by id'
+        }
+      }
+    }
+  };
+}
+
 function createHttpServer(app) {
   const { service } = app;
+  const openApiSpec = createOpenApiSpec();
 
   return http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
 
     try {
+      if (req.method === 'GET' && url.pathname === '/') {
+        sendJson(res, 200, {
+          name: 'Async Notification API',
+          description: 'Public API for asynchronous notification delivery.',
+          docs: '/openapi.json',
+          health: '/health',
+          notifications: '/notifications',
+          metrics: '/metrics'
+        });
+        return;
+      }
+
       if (req.method === 'GET' && url.pathname === '/health') {
         sendJson(res, 200, { status: 'ok' });
+        return;
+      }
+
+      if (req.method === 'GET' && url.pathname === '/openapi.json') {
+        sendJson(res, 200, openApiSpec);
         return;
       }
 

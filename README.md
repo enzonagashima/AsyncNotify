@@ -1,58 +1,45 @@
 # Async Notification API
 
-API de notificacoes assincronas com fila em memoria, processamento em background, retry automatico e dead-letter.
+API de notificacoes assincronas criada para ser realmente util a outros desenvolvedores.
+Ela funciona como um pequeno backend para testar integracoes, receber webhooks e acompanhar
+o ciclo de vida das mensagens sem perder estado em reinicios.
 
-## Visao geral
+## O que torna o projeto util
 
-Esta API foi criada como um projeto de portfolio para demonstrar:
+- recebe notificacoes via HTTP
+- processa em background
+- entrega para webhooks reais
+- persiste dados em disco
+- retoma jobs pendentes apos reinicio
+- expõe status, lista e metricas
+- permite simular falhas e validar resiliencia
 
-- criacao de notificacoes via HTTP
-- processamento assíncrono
-- tratamento de falhas temporarias com reprocessamento
-- controle de falhas definitivas com dead-letter
-- consulta de status e metricas
+## Casos de uso
 
-## Principais recursos
-
-- aceita notificacoes via `POST`
-- processa mensagens em segundo plano
-- suporta templates reutilizaveis
-- simula falhas para teste de resiliencia
-- expõe metricas de execucao
+- testar uma integracao com webhook
+- simular uma fila de notificacoes em ambiente local
+- validar retry e tratamento de erro
+- demonstrar backend assíncrono em um portfólio
+- usar como base para um produto maior
 
 ## Endpoints
+
+### `GET /`
+Resumo rapido da API e links para as rotas principais.
 
 ### `GET /health`
 Retorna o estado da API.
 
-Exemplo de resposta:
-
-```json
-{
-  "status": "ok"
-}
-```
+### `GET /openapi.json`
+Retorna uma documentacao simples em formato OpenAPI.
 
 ### `GET /metrics`
 Retorna metricas do processamento.
 
-Exemplo de resposta:
-
-```json
-{
-  "enqueued": 1,
-  "sent": 1,
-  "failed": 0,
-  "retried": 0,
-  "queued": 0,
-  "total": 1
-}
-```
-
 ### `GET /notifications`
 Lista todas as notificacoes criadas.
 
-Opcionalmente aceita filtro por status:
+Filtragem opcional por status:
 
 - `GET /notifications?status=pending`
 - `GET /notifications?status=sent`
@@ -73,6 +60,20 @@ Exemplo de corpo:
   "template": "welcome",
   "variables": {
     "name": "Ana"
+  }
+}
+```
+
+Exemplo para webhook:
+
+```json
+{
+  "channel": "webhook",
+  "recipient": "integration@example.com",
+  "template": "welcome",
+  "webhookUrl": "https://your-app.example.com/webhook",
+  "variables": {
+    "name": "Integration Tester"
   }
 }
 ```
@@ -125,6 +126,12 @@ Por padrao a API sobe em:
 http://localhost:3001
 ```
 
+Na primeira execucao, a API cria um arquivo de dados em:
+
+```text
+project-06-async-notifications/data/notifications-store.json
+```
+
 ## Como testar
 
 Executar a suite automatizada:
@@ -139,11 +146,10 @@ npm test
 2. Copie o `id` da resposta
 3. Consulte o status com `GET /notifications/:id`
 4. Veja as metricas com `GET /metrics`
-
-## Credenciais de exemplo
-
-Este projeto nao usa autenticacao real. Ele foca em fluxo de notificacoes, fila e processamento.
+5. Abra `GET /openapi.json` para ver a documentacao da API
 
 ## Valor do projeto
 
-Este projeto mostra uma API pensada para confiabilidade operacional, com cuidado para nao perder notificacoes e para lidar com falhas de forma previsivel.
+Este projeto mostra uma API pensada para confiabilidade operacional e utilidade real.
+Ele pode servir como base para times que precisam testar integracoes, validar webhooks
+ou demonstrar uma arquitetura assíncrona simples, persistente e resiliente.

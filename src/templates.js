@@ -22,3 +22,7 @@ export function renderTemplate(templateName, variables = {}) {
 
   return template(variables);
 }
+
+export function listTemplates() {
+  return Object.keys(templates);
+}

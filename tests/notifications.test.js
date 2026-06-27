@@ -1,9 +1,24 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdirSync } from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { randomUUID } from 'node:crypto';
+import http from 'node:http';
 import { createServer } from '../src/server.js';
 
+function createTempStoragePath() {
+  const dir = path.join(os.tmpdir(), 'async-notification-service-tests');
+  mkdirSync(dir, { recursive: true });
+  return path.join(dir, `${randomUUID()}.json`);
+}
+
 async function startTestServer() {
-  const server = createServer({ deliveryDelayMs: 15, deadLetterLimit: 3 });
+  const server = createServer({
+    deliveryDelayMs: 15,
+    deadLetterLimit: 3,
+    storagePath: createTempStoragePath()
+  });
 
   const port = await new Promise((resolve) => {
     server.listen(0, () => {
@@ -13,6 +28,55 @@ async function startTestServer() {
 
   return {
     baseUrl: `http://127.0.0.1:${port}`,
+    close: () => new Promise((resolve) => server.close(resolve))
+  };
+}
+
+async function startPersistentServer(storagePath) {
+  const server = createServer({
+    deliveryDelayMs: 20,
+    deadLetterLimit: 3,
+    storagePath
+  });
+
+  const port = await new Promise((resolve) => {
+    server.listen(0, () => {
+      resolve(server.address().port);
+    });
+  });
+
+  return {
+    baseUrl: `http://127.0.0.1:${port}`,
+    close: () => new Promise((resolve) => server.close(resolve))
+  };
+}
+
+async function startWebhookReceiver() {
+  const events = [];
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+
+    req.on('data', (chunk) => {
+      chunks.push(chunk);
+    });
+
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8') || '{}';
+      events.push(JSON.parse(raw));
+      res.writeHead(204);
+      res.end();
+    });
+  });
+
+  const port = await new Promise((resolve) => {
+    server.listen(0, () => {
+      resolve(server.address().port);
+    });
+  });
+
+  return {
+    url: `http://127.0.0.1:${port}/notify`,
+    events,
     close: () => new Promise((resolve) => server.close(resolve))
   };
 }
@@ -83,6 +147,68 @@ test('notification is accepted and processed asynchronously', async () => {
     assert.equal(done.rendered.subject, 'Welcome, Ana!');
   } finally {
     await app.close();
+  }
+});
+
+test('notifications survive a restart through persistence', async () => {
+  const storagePath = createTempStoragePath();
+  const first = await startPersistentServer(storagePath);
+
+  try {
+    const create = await request(first.baseUrl, '/notifications', {
+      method: 'POST',
+      body: JSON.stringify({
+        channel: 'email',
+        recipient: 'maria@example.com',
+        template: 'welcome',
+        variables: { name: 'Maria' }
+      })
+    });
+
+    assert.equal(create.response.status, 202);
+  } finally {
+    await first.close();
+  }
+
+  const second = await startPersistentServer(storagePath);
+
+  try {
+    const list = await request(second.baseUrl, '/notifications');
+
+    assert.equal(list.response.status, 200);
+    assert.equal(list.body.items.length, 1);
+    assert.equal(list.body.items[0].recipient, 'maria@example.com');
+  } finally {
+    await second.close();
+  }
+});
+
+test('webhook notifications are delivered to an external endpoint', async () => {
+  const storagePath = createTempStoragePath();
+  const receiver = await startWebhookReceiver();
+  const app = await startPersistentServer(storagePath);
+
+  try {
+    const create = await request(app.baseUrl, '/notifications', {
+      method: 'POST',
+      body: JSON.stringify({
+        channel: 'webhook',
+        recipient: 'integration@example.com',
+        template: 'welcome',
+        webhookUrl: receiver.url,
+        variables: { name: 'Integration Tester' }
+      })
+    });
+
+    const done = await waitForStatus(app.baseUrl, create.body.notification.id, 'sent', 2000);
+
+    assert.equal(done.channel, 'webhook');
+    assert.equal(receiver.events.length, 1);
+    assert.equal(receiver.events[0].notificationId, create.body.notification.id);
+    assert.equal(receiver.events[0].subject, 'Welcome, Integration Tester!');
+  } finally {
+    await app.close();
+    await receiver.close();
   }
 });
 

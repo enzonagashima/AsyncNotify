@@ -1,8 +1,14 @@
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { renderTemplate } from './templates.js';
+import { fileURLToPath, URL } from 'node:url';
+import { listTemplates, renderTemplate } from './templates.js';
 
-const ALLOWED_CHANNELS = new Set(['email', 'sms', 'push']);
+const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
+const DEFAULT_STORAGE_PATH = path.resolve(MODULE_DIR, '..', 'data', 'notifications-store.json');
+const ALLOWED_CHANNELS = new Set(['email', 'sms', 'push', 'webhook']);
 const ALLOWED_STATUSES = new Set(['pending', 'processing', 'sent', 'failed']);
+const RECOVERABLE_STATUSES = new Set(['pending', 'processing']);
 
 function nowIso() {
   return new Date().toISOString();
@@ -21,6 +27,18 @@ function cloneJob(job) {
   };
 }
 
+function normalizeJob(job) {
+  const copy = cloneJob(job);
+
+  if (RECOVERABLE_STATUSES.has(copy.status)) {
+    copy.status = 'pending';
+    copy.updatedAt = nowIso();
+    copy.lastError = copy.lastError ?? 'Recovered after restart';
+  }
+
+  return copy;
+}
+
 function validatePayload(payload) {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
     return 'Body must be a JSON object';
@@ -36,6 +54,26 @@ function validatePayload(payload) {
 
   if (typeof payload.template !== 'string' || payload.template.trim() === '') {
     return 'template is required';
+  }
+
+  if (!listTemplates().includes(payload.template)) {
+    return `template must be one of: ${listTemplates().join(', ')}`;
+  }
+
+  if (payload.channel === 'webhook') {
+    if (typeof payload.webhookUrl !== 'string' || payload.webhookUrl.trim() === '') {
+      return 'webhookUrl is required when channel is webhook';
+    }
+
+    try {
+      const webhookUrl = new URL(payload.webhookUrl);
+
+      if (!['http:', 'https:'].includes(webhookUrl.protocol)) {
+        return 'webhookUrl must use http or https';
+      }
+    } catch (error) {
+      return 'webhookUrl must be a valid URL';
+    }
   }
 
   if (payload.variables !== undefined && (typeof payload.variables !== 'object' || Array.isArray(payload.variables) || payload.variables === null)) {
@@ -56,7 +94,9 @@ function validatePayload(payload) {
 export function createNotificationService(options = {}) {
   const {
     deliveryDelayMs = 60,
-    deadLetterLimit = 3
+    deadLetterLimit = 3,
+    storagePath = DEFAULT_STORAGE_PATH,
+    webhookTimeoutMs = 2500
   } = options;
 
   const jobs = new Map();
@@ -71,25 +111,124 @@ export function createNotificationService(options = {}) {
   let pumping = false;
   let closed = false;
 
+  function ensureStorageDir() {
+    const dir = path.dirname(storagePath);
+    mkdirSync(dir, { recursive: true });
+  }
+
+  function persistState() {
+    if (!storagePath) {
+      return;
+    }
+
+    ensureStorageDir();
+
+    const payload = {
+      version: 1,
+      jobs: Array.from(jobs.values()),
+      metrics
+    };
+
+    writeFileSync(storagePath, JSON.stringify(payload, null, 2), 'utf8');
+  }
+
+  function loadState() {
+    if (!storagePath) {
+      return;
+    }
+
+    try {
+      const raw = readFileSync(storagePath, 'utf8');
+      const parsed = JSON.parse(raw);
+      const persistedJobs = Array.isArray(parsed.jobs) ? parsed.jobs : [];
+
+      for (const rawJob of persistedJobs) {
+        const job = normalizeJob(rawJob);
+        jobs.set(job.id, job);
+
+        if (job.status === 'pending') {
+          queue.push(job.id);
+        }
+      }
+
+      if (parsed.metrics && typeof parsed.metrics === 'object') {
+        metrics.enqueued = Number(parsed.metrics.enqueued ?? metrics.enqueued);
+        metrics.sent = Number(parsed.metrics.sent ?? metrics.sent);
+        metrics.failed = Number(parsed.metrics.failed ?? metrics.failed);
+        metrics.retried = Number(parsed.metrics.retried ?? metrics.retried);
+      }
+    } catch (error) {
+      if (error.code !== 'ENOENT') {
+        throw error;
+      }
+    }
+  }
+
+  loadState();
+
   async function deliver(job) {
     job.status = 'processing';
     job.updatedAt = nowIso();
-    await sleep(deliveryDelayMs);
+    persistState();
 
-    const rendered = renderTemplate(job.payload.template, job.payload.variables);
-    job.rendered = rendered;
-    job.attempts += 1;
+    try {
+      await sleep(deliveryDelayMs);
 
-    const shouldFail = job.attempts <= job.payload.simulateFailures;
+      const rendered = renderTemplate(job.payload.template, job.payload.variables);
+      job.rendered = rendered;
+      job.attempts += 1;
 
-    if (shouldFail) {
-      job.lastError = `Transient delivery error on attempt ${job.attempts}`;
+      const shouldFail = job.attempts <= job.payload.simulateFailures;
+
+      if (shouldFail) {
+        throw new Error(`Transient delivery error on attempt ${job.attempts}`);
+      }
+
+      if (job.channel === 'webhook') {
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), webhookTimeoutMs);
+
+        try {
+          const response = await fetch(job.payload.webhookUrl, {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json; charset=utf-8'
+            },
+            body: JSON.stringify({
+              notificationId: job.id,
+              channel: job.channel,
+              recipient: job.recipient,
+              subject: rendered.subject,
+              body: rendered.body,
+              variables: job.payload.variables,
+              createdAt: job.createdAt
+            }),
+            signal: controller.signal
+          });
+
+          if (!response.ok) {
+            throw new Error(`Webhook responded with HTTP ${response.status}`);
+          }
+        } finally {
+          clearTimeout(timeoutId);
+        }
+      }
+
+      job.status = 'sent';
+      job.deliveredAt = nowIso();
+      job.updatedAt = job.deliveredAt;
+      job.lastError = null;
+      metrics.sent += 1;
+      persistState();
+    } catch (error) {
+      job.lastError = error.message;
 
       if (job.attempts >= job.maxAttempts) {
         job.status = 'failed';
         job.updatedAt = nowIso();
         job.deadLetteredAt = nowIso();
         metrics.failed += 1;
+        persistState();
         return;
       }
 
@@ -97,14 +236,8 @@ export function createNotificationService(options = {}) {
       job.updatedAt = nowIso();
       metrics.retried += 1;
       queue.push(job.id);
-      return;
+      persistState();
     }
-
-    job.status = 'sent';
-    job.deliveredAt = nowIso();
-    job.updatedAt = job.deliveredAt;
-    job.lastError = null;
-    metrics.sent += 1;
   }
 
   async function pump() {
@@ -155,6 +288,7 @@ export function createNotificationService(options = {}) {
         recipient: payload.recipient,
         template: payload.template,
         variables: payload.variables ?? {},
+        webhookUrl: payload.webhookUrl ?? null,
         maxAttempts: payload.maxAttempts ?? deadLetterLimit,
         simulateFailures: payload.simulateFailures ?? 0
       },
@@ -171,6 +305,7 @@ export function createNotificationService(options = {}) {
     jobs.set(job.id, job);
     queue.push(job.id);
     metrics.enqueued += 1;
+    persistState();
     schedulePump();
 
     return cloneJob(job);
@@ -203,6 +338,7 @@ export function createNotificationService(options = {}) {
     metrics.sent = 0;
     metrics.failed = 0;
     metrics.retried = 0;
+    persistState();
   }
 
   function close() {
@@ -212,6 +348,10 @@ export function createNotificationService(options = {}) {
 
   function isIdle() {
     return queue.length === 0 && !pumping;
+  }
+
+  if (queue.length > 0) {
+    schedulePump();
   }
 
   return {
