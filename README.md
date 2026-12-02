@@ -1,155 +1,142 @@
-# Async Notification API
+# AsyncNotify — API de notificações assíncronas
 
-API de notificacoes assincronas criada para ser realmente util a outros desenvolvedores.
-Ela funciona como um pequeno backend para testar integracoes, receber webhooks e acompanhar
-o ciclo de vida das mensagens sem perder estado em reinicios.
+![Node.js](https://img.shields.io/badge/Node.js-20+-339933?logo=nodedotjs&logoColor=white)
+![Dependências](https://img.shields.io/badge/depend%C3%AAncias-0-brightgreen)
+![Testes](https://img.shields.io/badge/testes-node%3Atest-blue)
 
-## O que torna o projeto util
+Serviço HTTP que recebe notificações, coloca numa fila e entrega em segundo plano, com **retry**, **dead-letter**, **entrega via webhook** e **persistência em disco**: se o processo reiniciar, os jobs pendentes voltam para a fila.
 
-- recebe notificacoes via HTTP
-- processa em background
-- entrega para webhooks reais
-- persiste dados em disco
-- retoma jobs pendentes apos reinicio
-- expõe status, lista e metricas
-- permite simular falhas e validar resiliencia
+Escrito só com a biblioteca padrão do Node.js (`http`, `fs`, `crypto`, `fetch`), sem nenhuma dependência externa.
 
-## Casos de uso
+## Por que existe
 
-- testar uma integracao com webhook
-- simular uma fila de notificacoes em ambiente local
-- validar retry e tratamento de erro
-- demonstrar backend assíncrono em um portfólio
-- usar como base para um produto maior
+- Testar integrações com webhook localmente
+- Simular falhas transitórias e ver o retry acontecer
+- Estudar o ciclo de vida de um job assíncrono (`pending → processing → sent | failed`)
+- Servir de base para um serviço de notificações maior
+
+## Arquitetura
+
+```text
+POST /notifications ─► validação ─► fila em memória ─► worker (pump)
+                                         ▲                 │
+                                         │ retry           ▼
+                                         └──── falha ◄── entrega (email/sms/push simulados | webhook real)
+                                                           │
+                                     limite de tentativas ─┴─► failed (dead-letter)
+
+Estado (jobs + métricas) salvo em data/notifications-store.json a cada transição.
+```
+
+## Como rodar
+
+```bash
+git clone https://github.com/enzonagashima/AsyncNotify.git
+cd AsyncNotify
+npm start          # http://localhost:3001
+npm test           # suíte automatizada (node:test)
+```
+
+Com Docker:
+
+```bash
+docker build -t asyncnotify .
+docker run -p 3001:3001 -v asyncnotify-data:/app/data asyncnotify
+```
+
+A porta pode ser trocada com a variável `PORT`.
 
 ## Endpoints
 
-### `GET /`
-Resumo rapido da API e links para as rotas principais.
+| Método | Rota                    | Descrição                                        |
+| ------ | ----------------------- | ------------------------------------------------ |
+| GET    | `/`                     | Resumo da API e links                            |
+| GET    | `/health`               | Health check                                     |
+| GET    | `/openapi.json`         | Especificação OpenAPI                            |
+| GET    | `/metrics`              | Enfileiradas, enviadas, falhas, retries e fila   |
+| GET    | `/notifications`        | Lista notificações (`?status=pending\|sent\|failed`) |
+| GET    | `/notifications/:id`    | Detalha uma notificação                          |
+| POST   | `/notifications`        | Cria uma notificação (responde `202 Accepted`)   |
 
-### `GET /health`
-Retorna o estado da API.
-
-### `GET /openapi.json`
-Retorna uma documentacao simples em formato OpenAPI.
-
-### `GET /metrics`
-Retorna metricas do processamento.
-
-### `GET /notifications`
-Lista todas as notificacoes criadas.
-
-Filtragem opcional por status:
-
-- `GET /notifications?status=pending`
-- `GET /notifications?status=sent`
-- `GET /notifications?status=failed`
-
-### `GET /notifications/:id`
-Retorna uma notificacao especifica pelo ID.
-
-### `POST /notifications`
-Cria uma nova notificacao para processamento.
-
-Exemplo de corpo:
+### Criar notificação
 
 ```json
 {
   "channel": "email",
   "recipient": "ana@example.com",
   "template": "welcome",
-  "variables": {
-    "name": "Ana"
-  }
+  "variables": { "name": "Ana" }
 }
 ```
 
-Exemplo para webhook:
+**Webhook** (a entrega faz um `POST` real na URL, com timeout de 2,5 s):
 
 ```json
 {
   "channel": "webhook",
   "recipient": "integration@example.com",
   "template": "welcome",
-  "webhookUrl": "https://your-app.example.com/webhook",
-  "variables": {
-    "name": "Integration Tester"
-  }
+  "webhookUrl": "https://seu-app.example.com/webhook",
+  "variables": { "name": "Integration Tester" }
 }
 ```
 
-Exemplo com falhas simuladas:
+**Simulando falhas** (falha 1 vez e entrega na 2ª tentativa):
 
 ```json
 {
   "channel": "sms",
   "recipient": "+5511999999999",
   "template": "password_reset",
-  "variables": {
-    "name": "Carlos",
-    "resetCode": "883311"
-  },
+  "variables": { "name": "Carlos", "resetCode": "883311" },
   "simulateFailures": 1,
   "maxAttempts": 3
 }
 ```
 
-Resposta esperada:
+| Campo              | Obrigatório | Descrição                                          |
+| ------------------ | ----------- | -------------------------------------------------- |
+| `channel`          | sim         | `email`, `sms`, `push` ou `webhook`                |
+| `recipient`        | sim         | Destinatário                                       |
+| `template`         | sim         | `welcome`, `order_shipped` ou `password_reset`     |
+| `variables`        | não         | Valores usados no template                         |
+| `webhookUrl`       | se webhook  | URL `http`/`https` de destino                      |
+| `maxAttempts`      | não         | Tentativas antes do dead-letter (padrão 3)         |
+| `simulateFailures` | não         | Quantas tentativas devem falhar de propósito       |
 
-- status HTTP `202`
-- notificacao criada com status inicial `pending`
+### Status
 
-## Status possiveis
+| Status       | Significado                                  |
+| ------------ | -------------------------------------------- |
+| `pending`    | Na fila, aguardando processamento            |
+| `processing` | Sendo entregue                               |
+| `sent`       | Entregue com sucesso                         |
+| `failed`     | Esgotou as tentativas (dead-letter)          |
 
-- `pending` - aguardando processamento
-- `processing` - sendo processada
-- `sent` - enviada com sucesso
-- `failed` - falhou apos atingir o limite de tentativas
+## Fluxo manual
 
-## Templates disponiveis
+1. `POST /notifications` e copie o `id` da resposta
+2. `GET /notifications/:id` para acompanhar o status
+3. `GET /metrics` para ver os contadores
+4. Reinicie o servidor com um job pendente e veja ele ser retomado
 
-- `welcome`
-- `order_shipped`
-- `password_reset`
-
-## Como executar
-
-Na pasta do projeto:
-
-```bash
-npm start
-```
-
-Por padrao a API sobe em:
-
-```text
-http://localhost:3001
-```
-
-Na primeira execucao, a API cria um arquivo de dados em:
+## Estrutura
 
 ```text
-project-06-async-notifications/data/notifications-store.json
+src/
+├── server.js                # Servidor HTTP e rotas
+├── notification-service.js  # Fila, worker, retry, persistência
+└── templates.js             # Templates de mensagem
+tests/
+└── notifications.test.js    # Testes de ponta a ponta
 ```
 
-## Como testar
+## Próximos passos
 
-Executar a suite automatizada:
+- Backoff exponencial entre tentativas
+- Endpoint para reprocessar itens da dead-letter
+- Trocar o arquivo JSON por SQLite ou Redis
 
-```bash
-npm test
-```
+---
 
-## Exemplo de fluxo manual
-
-1. Envie uma notificacao com `POST /notifications`
-2. Copie o `id` da resposta
-3. Consulte o status com `GET /notifications/:id`
-4. Veja as metricas com `GET /metrics`
-5. Abra `GET /openapi.json` para ver a documentacao da API
-
-## Valor do projeto
-
-Este projeto mostra uma API pensada para confiabilidade operacional e utilidade real.
-Ele pode servir como base para times que precisam testar integracoes, validar webhooks
-ou demonstrar uma arquitetura assíncrona simples, persistente e resiliente.
+Feito por [Enzo Hideki](https://github.com/enzonagashima).

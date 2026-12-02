@@ -45,7 +45,7 @@ function validatePayload(payload) {
   }
 
   if (!ALLOWED_CHANNELS.has(payload.channel)) {
-    return 'channel must be one of: email, sms, push';
+    return `channel must be one of: ${[...ALLOWED_CHANNELS].join(', ')}`;
   }
 
   if (typeof payload.recipient !== 'string' || payload.recipient.trim() === '') {
