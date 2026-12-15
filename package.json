@@ -3,9 +3,13 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Async notification service portfolio project with queue, retries and dead-letter handling.",
+  "description": "API de notificações assíncronas com fila, retry, dead-letter, webhooks e persistência em disco. Zero dependências.",
   "scripts": {
     "start": "node src/server.js",
     "test": "node --test"
-  }
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "author": "Enzo Hideki"
 }
